@@ -1,9 +1,20 @@
 import os
 from pathlib import Path
 import pandas as pd
-from psycopg2.extras import execute_values
 from dotenv import load_dotenv
-from database import get_connection, criar_tabelas
+from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+from database import (
+    get_engine,
+    get_session,
+    criar_tabelas,
+    Uf,
+    Municipio,
+    InstituicaoEnsino,
+    CursoTecnico,
+    InstituicaoCurso,
+)
 
 load_dotenv()
 
@@ -23,17 +34,18 @@ for local in LOCAIS_DADOS:
         PASTA_DADOS = Path(local)
         break
 
-ARQUIVO_CSV_UNIFICADO = PASTA_DADOS / "Tabela_Matricula_2025_V2.csv" if PASTA_DADOS else None
 ARQUIVO_ESCOLA = PASTA_DADOS / "Tabela_Escola_2025.csv" if PASTA_DADOS else None
 ARQUIVO_MATRICULA = PASTA_DADOS / "Tabela_Matricula_2025.csv" if PASTA_DADOS else None
 ARQUIVO_CURSO_TECNICO = PASTA_DADOS / "Tabela_Curso_Tecnico_2025.csv" if PASTA_DADOS else None
+ARQUIVO_UF_MUNICIPIO = BASE_DIR.parent / "CensoEscolarAPI20262" / "dataset" / "uf_municipio_ibge.sql"
 
 UFS_PERMITIDAS = [
     "MA", "PI", "CE", "RN", "PB", "PE", "AL", "SE", "BA",
     "MG", "ES", "RJ", "SP"
 ]
 
-COLUNAS = [
+COLUNAS_ESCOLA = [
+    "NU_ANO_CENSO",
     "NO_ENTIDADE",
     "CO_ENTIDADE",
     "NO_UF",
@@ -41,7 +53,17 @@ COLUNAS = [
     "CO_UF",
     "NO_MUNICIPIO",
     "CO_MUNICIPIO",
-    "NU_ANO_CENSO",
+    "IN_INTERNET",
+    "IN_BIBLIOTECA",
+    "IN_LABORATORIO_INFORMATICA",
+    "IN_QUADRA_ESPORTES",
+    "IN_ACESSIBILIDADE_INEXISTENTE",
+    "IN_AGUA_POTAVEL",
+    "IN_ESGOTO_INEXISTENTE",
+]
+
+COLUNAS_MATRICULA = [
+    "CO_ENTIDADE",
     "QT_MAT_BAS",
     "QT_MAT_INF",
     "QT_MAT_FUND",
@@ -70,16 +92,12 @@ def to_int(valor, default=0):
 
 
 def carregar_matriculas():
-    colunas_mat = [
-        "CO_ENTIDADE", "QT_MAT_BAS", "QT_MAT_INF", "QT_MAT_FUND",
-        "QT_MAT_MED", "QT_MAT_PROF", "QT_MAT_EJA", "QT_MAT_ESP"
-    ]
     partes = []
     for chunk in pd.read_csv(
         ARQUIVO_MATRICULA,
         sep=";",
         encoding="latin1",
-        usecols=colunas_mat,
+        usecols=COLUNAS_MATRICULA,
         chunksize=CHUNK_SIZE,
         low_memory=False
     ):
@@ -88,14 +106,47 @@ def carregar_matriculas():
     return df.drop_duplicates(subset=["CO_ENTIDADE"])
 
 
-def importar_cursos(conexao):
+def importar_ufs_municipios(engine, ufs_dict, municipios_dict):
+    if ARQUIVO_UF_MUNICIPIO.exists():
+        raw_conn = engine.raw_connection()
+        try:
+            with open(ARQUIVO_UF_MUNICIPIO, encoding="utf-8") as file:
+                sql_content = file.read()
+            with raw_conn.cursor() as cursor:
+                cursor.execute(sql_content)
+            raw_conn.commit()
+            print("Tabelas tb_uf e tb_municipio carregadas a partir de uf_municipio_ibge.sql.")
+            return
+        finally:
+            raw_conn.close()
+
+    with get_session(engine) as session:
+        if ufs_dict:
+            stmt_uf = pg_insert(Uf).values(
+                [{"co_uf": k, "no_uf": v} for k, v in ufs_dict.items()]
+            ).on_conflict_do_nothing(index_elements=["co_uf"])
+            session.execute(stmt_uf)
+
+        if municipios_dict:
+            stmt_mun = pg_insert(Municipio).values(
+                [
+                    {"co_municipio": k, "co_uf": v[0], "no_municipio": v[1]}
+                    for k, v in municipios_dict.items()
+                ]
+            ).on_conflict_do_nothing(index_elements=["co_municipio"])
+            session.execute(stmt_mun)
+
+        session.commit()
+
+
+def importar_cursos(engine):
     if not ARQUIVO_CURSO_TECNICO or not ARQUIVO_CURSO_TECNICO.exists():
         print("Arquivo Tabela_Curso_Tecnico_2025.csv não encontrado.")
         return 0
 
-    with conexao.cursor() as cursor:
-        cursor.execute("SELECT co_entidade, id FROM tb_instituicao_ensino")
-        mapa_ie = {str(row[0]): row[1] for row in cursor.fetchall()}
+    with get_session(engine) as session:
+        rows_ie = session.execute(select(InstituicaoEnsino.co_entidade, InstituicaoEnsino.id)).all()
+        mapa_ie = {str(row[0]): row[1] for row in rows_ie}
 
     if not mapa_ie:
         return 0
@@ -121,55 +172,51 @@ def importar_cursos(conexao):
         for row in df.itertuples(index=False):
             co_curso = int(row.CO_CURSO_EDUC_PROFISSIONAL)
             if co_curso not in cursos_unicos:
-                cursos_unicos[co_curso] = (
-                    co_curso,
-                    str(row.NO_CURSO_EDUC_PROFISSIONAL),
-                    to_int(row.ID_AREA_CURSO_PROFISSIONAL, None),
-                    str(row.NO_AREA_CURSO_PROFISSIONAL) if pd.notna(row.NO_AREA_CURSO_PROFISSIONAL) else None
-                )
+                cursos_unicos[co_curso] = {
+                    "co_curso": co_curso,
+                    "nome": str(row.NO_CURSO_EDUC_PROFISSIONAL),
+                    "codigo_area": to_int(row.ID_AREA_CURSO_PROFISSIONAL, None),
+                    "nome_area": str(row.NO_AREA_CURSO_PROFISSIONAL) if pd.notna(row.NO_AREA_CURSO_PROFISSIONAL) else None,
+                }
             vinculos_brutos.append((
                 mapa_ie[str(row.CO_ENTIDADE)],
                 co_curso,
                 int(row.NU_ANO_CENSO),
                 to_int(row.QT_CURSO_TEC, 0),
-                to_int(row.QT_MAT_CURSO_TEC, 0)
+                to_int(row.QT_MAT_CURSO_TEC, 0),
             ))
 
-    with conexao.cursor() as cursor:
+    with get_session(engine) as session:
         if cursos_unicos:
-            execute_values(
-                cursor,
-                """
-                INSERT INTO tb_curso_tecnico (co_curso, nome, codigo_area, nome_area)
-                VALUES %s
-                ON CONFLICT (co_curso) DO NOTHING
-                """,
+            stmt_cursos = pg_insert(CursoTecnico).values(
                 list(cursos_unicos.values())
-            )
+            ).on_conflict_do_nothing(index_elements=["co_curso"])
+            session.execute(stmt_cursos)
+            session.commit()
 
-        cursor.execute("SELECT co_curso, id FROM tb_curso_tecnico")
-        mapa_curso = {int(row[0]): row[1] for row in cursor.fetchall()}
+        rows_curso = session.execute(select(CursoTecnico.co_curso, CursoTecnico.id)).all()
+        mapa_curso = {int(row[0]): row[1] for row in rows_curso}
 
         vinculos = [
-            (ie_id, mapa_curso[co_curso], ano, qt_cursos, qt_mat)
+            {
+                "instituicao_ensino_id": ie_id,
+                "curso_id": mapa_curso[co_curso],
+                "ano_censo": ano,
+                "quantidade_cursos": qt_cursos,
+                "quantidade_matriculas": qt_mat,
+            }
             for ie_id, co_curso, ano, qt_cursos, qt_mat in vinculos_brutos
             if co_curso in mapa_curso
         ]
 
-        if vinculos:
-            execute_values(
-                cursor,
-                """
-                INSERT INTO tb_instituicao_curso (
-                    instituicao_ensino_id, curso_id, ano_censo, quantidade_cursos, quantidade_matriculas
-                )
-                VALUES %s
-                ON CONFLICT (instituicao_ensino_id, curso_id, ano_censo) DO NOTHING
-                """,
-                vinculos,
-                page_size=2000
+        for i in range(0, len(vinculos), 2000):
+            lote = vinculos[i:i + 2000]
+            stmt_vinculos = pg_insert(InstituicaoCurso).values(lote).on_conflict_do_nothing(
+                constraint="uk_instituicao_curso"
             )
-    conexao.commit()
+            session.execute(stmt_vinculos)
+            session.commit()
+
     print(f"Importação de cursos concluída: {len(cursos_unicos)} cursos, {len(vinculos)} vínculos.")
     return len(vinculos)
 
@@ -178,149 +225,93 @@ def importar_dados():
     if not PASTA_DADOS or not PASTA_DADOS.exists():
         raise FileNotFoundError(f"Pasta de microdados não encontrada: {PASTA_DADOS}")
 
-    conexao = get_connection()
-    try:
-        criar_tabelas(conexao, recriar=True)
+    if not ARQUIVO_ESCOLA or not ARQUIVO_ESCOLA.exists() or not ARQUIVO_MATRICULA or not ARQUIVO_MATRICULA.exists():
+        raise FileNotFoundError(f"Arquivos Tabela_Escola_2025.csv e Tabela_Matricula_2025.csv não encontrados em: {PASTA_DADOS}")
 
-        total_importado = 0
-        codigos_vistos = set()
+    engine = get_engine()
+    criar_tabelas(engine, recriar=True)
 
-        if ARQUIVO_CSV_UNIFICADO and ARQUIVO_CSV_UNIFICADO.exists():
-            blocos = pd.read_csv(
-                ARQUIVO_CSV_UNIFICADO,
-                sep=";",
-                encoding="latin1",
-                usecols=COLUNAS,
-                chunksize=CHUNK_SIZE,
-                low_memory=False
-            )
-            for numero_bloco, df in enumerate(blocos, start=1):
-                df = df[df["SG_UF"].isin(UFS_PERMITIDAS)].copy()
-                if df.empty:
-                    continue
-                df = df[COLUNAS].drop_duplicates(subset=["CO_ENTIDADE"])
-                df["CO_ENTIDADE"] = df["CO_ENTIDADE"].astype(str)
-                df = df[~df["CO_ENTIDADE"].isin(codigos_vistos)]
-                if df.empty:
-                    continue
-                codigos_vistos.update(df["CO_ENTIDADE"].tolist())
+    df_matriculas = carregar_matriculas()
+    total_importado = 0
+    codigos_vistos = set()
+    ufs_dict = {}
+    municipios_dict = {}
 
-                registros = [
-                    (
-                        str(row.NO_ENTIDADE),
-                        str(row.CO_ENTIDADE),
-                        str(row.NO_UF),
-                        str(row.SG_UF),
-                        int(row.CO_UF),
-                        str(row.NO_MUNICIPIO),
-                        int(row.CO_MUNICIPIO),
-                        int(row.NU_ANO_CENSO),
-                        to_int(row.QT_MAT_BAS),
-                        to_int(row.QT_MAT_INF),
-                        to_int(row.QT_MAT_FUND),
-                        to_int(row.QT_MAT_MED),
-                        to_int(row.QT_MAT_PROF),
-                        to_int(row.QT_MAT_EJA),
-                        to_int(row.QT_MAT_ESP),
-                    )
-                    for row in df.itertuples(index=False)
-                ]
+    blocos = pd.read_csv(
+        ARQUIVO_ESCOLA,
+        sep=";",
+        encoding="latin1",
+        usecols=COLUNAS_ESCOLA,
+        chunksize=CHUNK_SIZE,
+        low_memory=False
+    )
 
-                with conexao.cursor() as cursor:
-                    execute_values(
-                        cursor,
-                        """
-                        INSERT INTO tb_instituicao_ensino (
-                            no_entidade, co_entidade, no_uf, sg_uf, co_uf,
-                            no_municipio, co_municipio, nu_ano_censo,
-                            qt_mat_bas, qt_mat_inf, qt_mat_fund, qt_mat_med,
-                            qt_mat_prof, qt_mat_eja, qt_mat_esp
-                        )
-                        VALUES %s
-                        ON CONFLICT (co_entidade) DO NOTHING
-                        """,
-                        registros,
-                        page_size=2000
-                    )
-                conexao.commit()
-                total_importado += len(registros)
-                print(f"Bloco {numero_bloco}: {len(registros)} instituições inseridas. Total: {total_importado}")
+    with get_session(engine) as session:
+        for numero_bloco, chunk in enumerate(blocos, start=1):
+            filtrado = chunk[chunk["SG_UF"].isin(UFS_PERMITIDAS)].copy()
+            if filtrado.empty:
+                continue
 
-        elif ARQUIVO_ESCOLA and ARQUIVO_ESCOLA.exists() and ARQUIVO_MATRICULA and ARQUIVO_MATRICULA.exists():
-            df_matriculas = carregar_matriculas()
-            colunas_escola = [
-                "NU_ANO_CENSO", "NO_ENTIDADE", "CO_ENTIDADE",
-                "NO_UF", "SG_UF", "CO_UF", "NO_MUNICIPIO", "CO_MUNICIPIO"
-            ]
-            blocos = pd.read_csv(
-                ARQUIVO_ESCOLA,
-                sep=";",
-                encoding="latin1",
-                usecols=colunas_escola,
-                chunksize=CHUNK_SIZE,
-                low_memory=False
-            )
-            for numero_bloco, chunk in enumerate(blocos, start=1):
-                filtrado = chunk[chunk["SG_UF"].isin(UFS_PERMITIDAS)].copy()
-                if filtrado.empty:
-                    continue
-                merged = pd.merge(filtrado, df_matriculas, on="CO_ENTIDADE", how="inner")
-                if merged.empty:
-                    continue
-                merged = merged[COLUNAS].drop_duplicates(subset=["CO_ENTIDADE"])
-                merged["CO_ENTIDADE"] = merged["CO_ENTIDADE"].astype(str)
-                merged = merged[~merged["CO_ENTIDADE"].isin(codigos_vistos)]
-                if merged.empty:
-                    continue
-                codigos_vistos.update(merged["CO_ENTIDADE"].tolist())
+            merged = pd.merge(filtrado, df_matriculas, on="CO_ENTIDADE", how="inner")
+            if merged.empty:
+                continue
 
-                registros = [
-                    (
-                        str(row.NO_ENTIDADE),
-                        str(row.CO_ENTIDADE),
-                        str(row.NO_UF),
-                        str(row.SG_UF),
-                        int(row.CO_UF),
-                        str(row.NO_MUNICIPIO),
-                        int(row.CO_MUNICIPIO),
-                        int(row.NU_ANO_CENSO),
-                        to_int(row.QT_MAT_BAS),
-                        to_int(row.QT_MAT_INF),
-                        to_int(row.QT_MAT_FUND),
-                        to_int(row.QT_MAT_MED),
-                        to_int(row.QT_MAT_PROF),
-                        to_int(row.QT_MAT_EJA),
-                        to_int(row.QT_MAT_ESP),
-                    )
-                    for row in merged.itertuples(index=False)
-                ]
+            merged = merged.drop_duplicates(subset=["CO_ENTIDADE"])
+            merged["CO_ENTIDADE"] = merged["CO_ENTIDADE"].astype(str)
+            merged = merged[~merged["CO_ENTIDADE"].isin(codigos_vistos)]
+            if merged.empty:
+                continue
 
-                with conexao.cursor() as cursor:
-                    execute_values(
-                        cursor,
-                        """
-                        INSERT INTO tb_instituicao_ensino (
-                            no_entidade, co_entidade, no_uf, sg_uf, co_uf,
-                            no_municipio, co_municipio, nu_ano_censo,
-                            qt_mat_bas, qt_mat_inf, qt_mat_fund, qt_mat_med,
-                            qt_mat_prof, qt_mat_eja, qt_mat_esp
-                        )
-                        VALUES %s
-                        ON CONFLICT (co_entidade) DO NOTHING
-                        """,
-                        registros,
-                        page_size=2000
-                    )
-                conexao.commit()
-                total_importado += len(registros)
-                print(f"Bloco {numero_bloco}: {len(registros)} instituições inseridas. Total: {total_importado}")
-        else:
-            raise FileNotFoundError(f"Arquivos CSV não encontrados em: {PASTA_DADOS}")
+            codigos_vistos.update(merged["CO_ENTIDADE"].tolist())
 
-        print(f"Importação de instituições concluída. Total: {total_importado}")
-        importar_cursos(conexao)
-    finally:
-        conexao.close()
+            registros = []
+            for row in merged.itertuples(index=False):
+                co_uf = int(row.CO_UF)
+                no_uf = str(row.NO_UF)
+                co_mun = int(row.CO_MUNICIPIO)
+                no_mun = str(row.NO_MUNICIPIO)
+                ufs_dict[co_uf] = no_uf
+                municipios_dict[co_mun] = (co_uf, no_mun)
+
+                registros.append({
+                    "no_entidade": str(row.NO_ENTIDADE),
+                    "co_entidade": str(row.CO_ENTIDADE),
+                    "no_uf": no_uf,
+                    "sg_uf": str(row.SG_UF),
+                    "co_uf": co_uf,
+                    "no_municipio": no_mun,
+                    "co_municipio": co_mun,
+                    "nu_ano_censo": int(row.NU_ANO_CENSO),
+                    "qt_mat_bas": to_int(row.QT_MAT_BAS),
+                    "qt_mat_inf": to_int(row.QT_MAT_INF),
+                    "qt_mat_fund": to_int(row.QT_MAT_FUND),
+                    "qt_mat_med": to_int(row.QT_MAT_MED),
+                    "qt_mat_prof": to_int(row.QT_MAT_PROF),
+                    "qt_mat_eja": to_int(row.QT_MAT_EJA),
+                    "qt_mat_esp": to_int(row.QT_MAT_ESP),
+                    "in_internet": to_int(row.IN_INTERNET, None),
+                    "in_biblioteca": to_int(row.IN_BIBLIOTECA, None),
+                    "in_laboratorio_informatica": to_int(row.IN_LABORATORIO_INFORMATICA, None),
+                    "in_quadra_esportes": to_int(row.IN_QUADRA_ESPORTES, None),
+                    "in_acessibilidade_inexistente": to_int(row.IN_ACESSIBILIDADE_INEXISTENTE, None),
+                    "in_agua_potavel": to_int(row.IN_AGUA_POTAVEL, None),
+                    "in_esgoto_inexistente": to_int(row.IN_ESGOTO_INEXISTENTE, None),
+                })
+
+            for i in range(0, len(registros), 2000):
+                lote = registros[i:i + 2000]
+                stmt = pg_insert(InstituicaoEnsino).values(lote).on_conflict_do_nothing(
+                    index_elements=["co_entidade"]
+                )
+                session.execute(stmt)
+            session.commit()
+
+            total_importado += len(registros)
+            print(f"Bloco {numero_bloco}: {len(registros)} instituições inseridas. Total: {total_importado}")
+
+    importar_ufs_municipios(engine, ufs_dict, municipios_dict)
+    print(f"Importação de instituições concluída. Total: {total_importado}")
+    importar_cursos(engine)
 
 
 if __name__ == "__main__":

@@ -1,77 +1,120 @@
 import os
-import psycopg2
+from datetime import datetime
+from typing import Optional
+
 from dotenv import load_dotenv
+from sqlalchemy import (
+    create_engine,
+    Integer,
+    SmallInteger,
+    String,
+    CHAR,
+    DateTime,
+    ForeignKey,
+    UniqueConstraint,
+    func,
+)
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, Session
 
 load_dotenv()
 
 
-def get_connection():
+class Base(DeclarativeBase):
+    pass
+
+
+class Uf(Base):
+    __tablename__ = "tb_uf"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    co_uf: Mapped[int] = mapped_column(SmallInteger, nullable=False, unique=True)
+    no_uf: Mapped[str] = mapped_column(String(50), nullable=False)
+
+
+class Municipio(Base):
+    __tablename__ = "tb_municipio"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    co_municipio: Mapped[int] = mapped_column(Integer, nullable=False, unique=True)
+    co_uf: Mapped[int] = mapped_column(SmallInteger, ForeignKey("tb_uf.co_uf"), nullable=False, index=True)
+    no_municipio: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
+
+
+class InstituicaoEnsino(Base):
+    __tablename__ = "tb_instituicao_ensino"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    no_entidade: Mapped[str] = mapped_column(String(255), nullable=False)
+    co_entidade: Mapped[str] = mapped_column(String(20), nullable=False, unique=True, index=True)
+    no_uf: Mapped[str] = mapped_column(String(255), nullable=False)
+    sg_uf: Mapped[str] = mapped_column(CHAR(2), nullable=False)
+    co_uf: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    no_municipio: Mapped[str] = mapped_column(String(255), nullable=False)
+    co_municipio: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    nu_ano_censo: Mapped[int] = mapped_column(Integer, nullable=False)
+    qt_mat_bas: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    qt_mat_inf: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    qt_mat_fund: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    qt_mat_med: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    qt_mat_prof: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    qt_mat_eja: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    qt_mat_esp: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    in_internet: Mapped[Optional[int]] = mapped_column(SmallInteger, nullable=True)
+    in_biblioteca: Mapped[Optional[int]] = mapped_column(SmallInteger, nullable=True)
+    in_laboratorio_informatica: Mapped[Optional[int]] = mapped_column(SmallInteger, nullable=True)
+    in_quadra_esportes: Mapped[Optional[int]] = mapped_column(SmallInteger, nullable=True)
+    in_acessibilidade_inexistente: Mapped[Optional[int]] = mapped_column(SmallInteger, nullable=True)
+    in_agua_potavel: Mapped[Optional[int]] = mapped_column(SmallInteger, nullable=True)
+    in_esgoto_inexistente: Mapped[Optional[int]] = mapped_column(SmallInteger, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, server_default=func.current_timestamp())
+    deleted_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+
+
+class CursoTecnico(Base):
+    __tablename__ = "tb_curso_tecnico"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    co_curso: Mapped[int] = mapped_column(Integer, nullable=False, unique=True)
+    nome: Mapped[str] = mapped_column(String(200), nullable=False)
+    codigo_area: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    nome_area: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
+
+
+class InstituicaoCurso(Base):
+    __tablename__ = "tb_instituicao_curso"
+    __table_args__ = (
+        UniqueConstraint("instituicao_ensino_id", "curso_id", "ano_censo", name="uk_instituicao_curso"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    instituicao_ensino_id: Mapped[int] = mapped_column(ForeignKey("tb_instituicao_ensino.id"), nullable=False, index=True)
+    curso_id: Mapped[int] = mapped_column(ForeignKey("tb_curso_tecnico.id"), nullable=False, index=True)
+    ano_censo: Mapped[int] = mapped_column(Integer, nullable=False)
+    quantidade_cursos: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, default=0)
+    quantidade_matriculas: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, default=0)
+
+
+def get_database_url():
+    uri = os.getenv("SQLALCHEMY_DATABASE_URI")
+    if uri:
+        return uri
     host = os.getenv("DB_HOST", "localhost")
-    port = int(os.getenv("DB_PORT", 5435))
+    port = os.getenv("DB_PORT", "5435")
     dbname = os.getenv("DB_NAME", "censoescolar")
     user = os.getenv("DB_USER", "postgres")
     password = os.getenv("DB_PASSWORD", "123456")
-
-    return psycopg2.connect(
-        host=host,
-        port=port,
-        dbname=dbname,
-        user=user,
-        password=password
-    )
+    return f"postgresql://{user}:{password}@{host}:{port}/{dbname}"
 
 
-def criar_tabelas(conexao, recriar=False):
-    with conexao.cursor() as cursor:
-        if recriar:
-            cursor.execute("DROP TABLE IF EXISTS tb_instituicao_curso CASCADE;")
-            cursor.execute("DROP TABLE IF EXISTS tb_curso_tecnico CASCADE;")
-            cursor.execute("DROP TABLE IF EXISTS tb_instituicao_ensino CASCADE;")
+def get_engine():
+    return create_engine(get_database_url())
 
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS tb_instituicao_ensino (
-                id SERIAL PRIMARY KEY,
-                no_entidade VARCHAR(255) NOT NULL,
-                co_entidade VARCHAR(20) NOT NULL UNIQUE,
-                no_uf VARCHAR(255) NOT NULL,
-                sg_uf CHAR(2) NOT NULL,
-                co_uf INTEGER NOT NULL,
-                no_municipio VARCHAR(255) NOT NULL,
-                co_municipio INTEGER NOT NULL,
-                nu_ano_censo INTEGER NOT NULL,
-                qt_mat_bas INTEGER NOT NULL DEFAULT 0,
-                qt_mat_inf INTEGER NOT NULL DEFAULT 0,
-                qt_mat_fund INTEGER NOT NULL DEFAULT 0,
-                qt_mat_med INTEGER NOT NULL DEFAULT 0,
-                qt_mat_prof INTEGER NOT NULL DEFAULT 0,
-                qt_mat_eja INTEGER NOT NULL DEFAULT 0,
-                qt_mat_esp INTEGER NOT NULL DEFAULT 0,
-                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                deleted_at TIMESTAMP NULL
-            );
 
-            CREATE TABLE IF NOT EXISTS tb_curso_tecnico (
-                id SERIAL PRIMARY KEY,
-                co_curso INTEGER NOT NULL UNIQUE,
-                nome VARCHAR(200) NOT NULL,
-                codigo_area INTEGER,
-                nome_area VARCHAR(200)
-            );
+def get_session(engine):
+    return Session(engine)
 
-            CREATE TABLE IF NOT EXISTS tb_instituicao_curso (
-                id SERIAL PRIMARY KEY,
-                instituicao_ensino_id INTEGER NOT NULL REFERENCES tb_instituicao_ensino(id),
-                curso_id INTEGER NOT NULL REFERENCES tb_curso_tecnico(id),
-                ano_censo INTEGER NOT NULL,
-                quantidade_cursos INTEGER DEFAULT 0,
-                quantidade_matriculas INTEGER DEFAULT 0,
-                CONSTRAINT uk_instituicao_curso UNIQUE (instituicao_ensino_id, curso_id, ano_censo)
-            );
 
-            CREATE INDEX IF NOT EXISTS ix_instituicao_co_entidade ON tb_instituicao_ensino (co_entidade);
-            CREATE INDEX IF NOT EXISTS ix_instituicao_co_uf ON tb_instituicao_ensino (co_uf);
-            CREATE INDEX IF NOT EXISTS ix_instituicao_co_municipio ON tb_instituicao_ensino (co_municipio);
-            CREATE INDEX IF NOT EXISTS ix_instituicao_curso_ie_id ON tb_instituicao_curso (instituicao_ensino_id);
-            CREATE INDEX IF NOT EXISTS ix_instituicao_curso_curso_id ON tb_instituicao_curso (curso_id);
-        """)
-        conexao.commit()
+def criar_tabelas(engine, recriar=False):
+    if recriar:
+        Base.metadata.drop_all(engine)
+    Base.metadata.create_all(engine)
