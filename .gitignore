@@ -1,0 +1,9 @@
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.env
+*.db
+*.sqlite3
+microdados_censo_escolar_*/
+*.csv
