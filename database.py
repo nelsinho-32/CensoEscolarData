@@ -103,7 +103,7 @@ def get_database_url():
     dbname = os.getenv("DB_NAME", "censoescolar")
     user = os.getenv("DB_USER", "postgres")
     password = os.getenv("DB_PASSWORD", "123456")
-    return f"postgresql://{user}:{password}@{host}:{port}/{dbname}"
+    return f"postgresql+psycopg2://{user}:{password}@{host}:{port}/{dbname}"
 
 
 def get_engine():
