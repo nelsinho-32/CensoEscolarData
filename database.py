@@ -21,22 +21,22 @@ def get_connection():
     )
 
 
-def criar_tabela(conexao, recriar=True):
+def criar_tabelas(conexao, recriar=False):
     with conexao.cursor() as cursor:
         if recriar:
-            cursor.execute("DROP VIEW IF EXISTS instituicoesensino CASCADE;")
+            cursor.execute("DROP TABLE IF EXISTS tb_instituicao_curso CASCADE;")
+            cursor.execute("DROP TABLE IF EXISTS tb_curso_tecnico CASCADE;")
             cursor.execute("DROP TABLE IF EXISTS tb_instituicao_ensino CASCADE;")
-            cursor.execute("DROP TABLE IF EXISTS instituicoesensino CASCADE;")
 
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS tb_instituicao_ensino (
                 id SERIAL PRIMARY KEY,
-                no_entidade TEXT NOT NULL,
-                co_entidade VARCHAR(50) NOT NULL UNIQUE,
-                no_uf VARCHAR(100) NOT NULL,
-                sg_uf VARCHAR(2) NOT NULL,
+                no_entidade VARCHAR(255) NOT NULL,
+                co_entidade VARCHAR(20) NOT NULL UNIQUE,
+                no_uf VARCHAR(255) NOT NULL,
+                sg_uf CHAR(2) NOT NULL,
                 co_uf INTEGER NOT NULL,
-                no_municipio TEXT NOT NULL,
+                no_municipio VARCHAR(255) NOT NULL,
                 co_municipio INTEGER NOT NULL,
                 nu_ano_censo INTEGER NOT NULL,
                 qt_mat_bas INTEGER NOT NULL DEFAULT 0,
@@ -50,13 +50,28 @@ def criar_tabela(conexao, recriar=True):
                 deleted_at TIMESTAMP NULL
             );
 
-            CREATE OR REPLACE VIEW instituicoesensino AS 
-            SELECT id, no_entidade, co_entidade, no_uf, sg_uf, co_uf, 
-                   no_municipio, co_municipio, nu_ano_censo, qt_mat_bas, 
-                   qt_mat_inf, qt_mat_fund, qt_mat_med, qt_mat_prof, 
-                   qt_mat_eja, qt_mat_esp, 
-                   (CASE WHEN deleted_at IS NOT NULL THEN 1 ELSE 0 END) AS excluido,
-                   created_at, deleted_at
-            FROM tb_instituicao_ensino;
+            CREATE TABLE IF NOT EXISTS tb_curso_tecnico (
+                id SERIAL PRIMARY KEY,
+                co_curso INTEGER NOT NULL UNIQUE,
+                nome VARCHAR(200) NOT NULL,
+                codigo_area INTEGER,
+                nome_area VARCHAR(200)
+            );
+
+            CREATE TABLE IF NOT EXISTS tb_instituicao_curso (
+                id SERIAL PRIMARY KEY,
+                instituicao_ensino_id INTEGER NOT NULL REFERENCES tb_instituicao_ensino(id),
+                curso_id INTEGER NOT NULL REFERENCES tb_curso_tecnico(id),
+                ano_censo INTEGER NOT NULL,
+                quantidade_cursos INTEGER DEFAULT 0,
+                quantidade_matriculas INTEGER DEFAULT 0,
+                CONSTRAINT uk_instituicao_curso UNIQUE (instituicao_ensino_id, curso_id, ano_censo)
+            );
+
+            CREATE INDEX IF NOT EXISTS ix_instituicao_co_entidade ON tb_instituicao_ensino (co_entidade);
+            CREATE INDEX IF NOT EXISTS ix_instituicao_co_uf ON tb_instituicao_ensino (co_uf);
+            CREATE INDEX IF NOT EXISTS ix_instituicao_co_municipio ON tb_instituicao_ensino (co_municipio);
+            CREATE INDEX IF NOT EXISTS ix_instituicao_curso_ie_id ON tb_instituicao_curso (instituicao_ensino_id);
+            CREATE INDEX IF NOT EXISTS ix_instituicao_curso_curso_id ON tb_instituicao_curso (curso_id);
         """)
         conexao.commit()
